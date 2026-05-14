@@ -37,3 +37,9 @@ __pycache__
 
 # python
 dist/
+
+# excluded subprojects / large data
+lingbot-va/
+xr_teleoprate_copy/.git/
+xr_teleoprate_copy/.git.bak/
+xr_teleoprate_copy/teleop/utils/data/
