@@ -34,7 +34,7 @@ import numpy as np
 
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize
 
-from .arm_controller import ArmController
+from .arm_controller import ArmController, INIT_POSE_READY
 from .gripper_controller import GripperController, GRIPPER_MIN, GRIPPER_MAX
 from .camera_client import CameraClient
 from .policy_client import PolicyClient
@@ -50,13 +50,31 @@ log = logging.getLogger("lingbot_g1.main")
 #   action_per_frame = 16 sub-steps per latent frame  → 32 sub-steps per chunk
 #   sub-step rate    = ~30 Hz (33.3 ms each)
 #   capture cadence  = every 4 sub-steps → 8 keyframes per chunk
-SUBSTEP_DT = 1.0 / 30.0
 CAPTURE_EVERY = 4
 FRAME_CHUNK = 2
 SUBSTEPS_PER_FRAME = 16
 
 
-def execute_chunk(action, arm_ctrl, grip_ctrl, cam_client, prompt, is_first_chunk):
+def log_chunk_summary(chunk_id, action):
+    """One-line summary of the per-joint range for a chunk so we can see what
+    the model is asking for before it streams to the robot."""
+    arm = action[:14]   # 14 arm joints
+    grip = action[14:]  # 2 grippers
+    arm_min = arm.min(axis=(1, 2))
+    arm_max = arm.max(axis=(1, 2))
+    log.info(f"[chunk {chunk_id}] arm joint ranges (rad):")
+    joint_names = [
+        "L_pitch", "L_roll ", "L_yaw  ", "L_elbow", "L_wrR  ", "L_wrP  ", "L_wrY  ",
+        "R_pitch", "R_roll ", "R_yaw  ", "R_elbow", "R_wrR  ", "R_wrP  ", "R_wrY  ",
+    ]
+    for i, name in enumerate(joint_names):
+        log.info(f"   {name}  min={arm_min[i]:+.3f}  max={arm_max[i]:+.3f}")
+    log.info(f"[chunk {chunk_id}] gripper L: [{grip[0].min():.2f}, {grip[0].max():.2f}] "
+             f"R: [{grip[1].min():.2f}, {grip[1].max():.2f}]")
+
+
+def execute_chunk(action, arm_ctrl, grip_ctrl, cam_client, prompt, is_first_chunk,
+                  substep_dt=1.0 / 30.0, verbose_substeps=True):
     """Dispatch one [16, 2, 16] action chunk to arms+grippers at 30 Hz.
 
     Returns list of 8 keyframe observations (camera-only payload, no prompt)
@@ -80,6 +98,14 @@ def execute_chunk(action, arm_ctrl, grip_ctrl, cam_client, prompt, is_first_chun
             l_grip = float(np.clip(cmd[14], GRIPPER_MIN, GRIPPER_MAX))
             r_grip = float(np.clip(cmd[15], GRIPPER_MIN, GRIPPER_MAX))
 
+            if verbose_substeps:
+                # Pretty-print the target the controller will see this tick.
+                # Format: L_arm(7 floats) | R_arm(7 floats) | L_grip R_grip
+                l_arm_str = " ".join(f"{x:+.3f}" for x in arm_q[:7])
+                r_arm_str = " ".join(f"{x:+.3f}" for x in arm_q[7:])
+                log.info(f"  t={t} f={f:2d} | L=[{l_arm_str}] R=[{r_arm_str}] "
+                         f"| g=({l_grip:.2f},{r_grip:.2f})")
+
             arm_ctrl.set_arm_target(arm_q)
             grip_ctrl.set_targets(l_grip, r_grip)
 
@@ -94,7 +120,7 @@ def execute_chunk(action, arm_ctrl, grip_ctrl, cam_client, prompt, is_first_chun
                     log.warning(f"Camera capture failed at frame={t} sub={f}: {e}")
 
             elapsed = time.time() - tic
-            sleep = SUBSTEP_DT - elapsed
+            sleep = substep_dt - elapsed
             if sleep > 0:
                 time.sleep(sleep)
 
@@ -115,7 +141,9 @@ def run(args):
     ChannelFactoryInitialize(0, args.iface)
 
     log.info("Starting ArmController")
-    arm = ArmController(publish_hz=50.0, velocity_limit=20.0)
+    # Use a low velocity limit for the init move; we raise it once we're
+    # at the ready pose and about to start streaming model actions.
+    arm = ArmController(publish_hz=50.0, velocity_limit=args.init_velocity_limit)
     arm.start()
 
     log.info("Starting GripperController")
@@ -124,6 +152,47 @@ def run(args):
 
     log.info("Starting CameraClient")
     cam = CameraClient(host=args.image_server)
+
+    # -------- Initialization: slowly move to the ready pose --------
+    if not args.skip_init:
+        log.info(f"Moving arms to ready pose over {args.init_duration:.1f}s "
+                 f"(velocity_limit={args.init_velocity_limit} rad/s)")
+        arm.move_to_pose(INIT_POSE_READY,
+                         duration=args.init_duration,
+                         velocity_limit=args.init_velocity_limit)
+        log.info(f"Opening grippers over {args.init_duration:.1f}s")
+        grip.move_to_targets(args.init_gripper_left,
+                             args.init_gripper_right,
+                             duration=args.init_duration)
+        log.info("Init complete.")
+
+        # Raise the velocity limit NOW (before standby) so the arm can fully
+        # settle at INIT_POSE_READY. Otherwise it stays clamped at
+        # init_velocity_limit through the standby pause, and when Enter is
+        # pressed the suddenly-raised clamp lets it lurch to the target.
+        log.info(f"Raising velocity limit to {args.velocity_limit} rad/s "
+                 f"so the arm can settle before standby")
+        arm.set_velocity_limit(args.velocity_limit)
+        # Give the arm a moment to finish settling at the target pose
+        time.sleep(args.settle_duration)
+        log.info("Arms settled at ready pose.")
+
+    # -------- Standby: hold the ready pose until the user starts the policy --------
+    # Arm + gripper publish threads keep streaming the current target, so the
+    # robot stays locked in place while we wait. The policy server isn't
+    # contacted until Enter is pressed — that way the operator can position
+    # the workspace and confirm everything is safe before motion starts.
+    if not args.auto_start:
+        log.info("===============================================================")
+        log.info("STANDBY: arms locked at ready pose.")
+        log.info("Set up the scene (place pink object, blue cross mark, etc.)")
+        log.info("Press [Enter] to connect to the policy server and start.")
+        log.info("Press [Ctrl+C] at any time to abort safely.")
+        log.info("===============================================================")
+        try:
+            input("")
+        except EOFError:
+            log.info("EOF on stdin — proceeding without prompt")
 
     log.info(f"Connecting to policy server ws://{args.server_host}:{args.server_port}")
     policy = PolicyClient(host=args.server_host, port=args.server_port)
@@ -146,12 +215,15 @@ def run(args):
         })
         action = result["action"]
         log.info(f"[chunk {chunk_id}] got action {action.shape}")
+        log_chunk_summary(chunk_id, action)
 
         while chunk_id < args.max_chunks:
             # Kick off the KV-cache update for THIS chunk in a thread so the
             # next inference can start immediately after.
             keyframes = execute_chunk(action, arm, grip, cam, args.prompt,
-                                      is_first_chunk=(chunk_id == 0))
+                                      is_first_chunk=(chunk_id == 0),
+                                      substep_dt=1.0 / args.substep_hz,
+                                      verbose_substeps=not args.quiet_substeps)
 
             # Hand the just-executed action and keyframes back to the server
             # so it can replace its predictions with reality.
@@ -187,6 +259,7 @@ def run(args):
             })
             action = result["action"]
             log.info(f"[chunk {chunk_id}] got action {action.shape}")
+            log_chunk_summary(chunk_id, action)
 
     finally:
         log.info("Shutting down — releasing arm_sdk")
@@ -212,6 +285,31 @@ def main():
                    help="How many action chunks to execute before stopping")
     p.add_argument("--video-guidance", type=float, default=5.0)
     p.add_argument("--action-guidance", type=float, default=1.0)
+
+    # ---- Safety / motion limits ----
+    p.add_argument("--init-velocity-limit", type=float, default=2.0,
+                   help="rad/s velocity cap during slow init move (default 2.0)")
+    p.add_argument("--velocity-limit", type=float, default=8.0,
+                   help="rad/s velocity cap during model-driven motion (default 8.0; "
+                        "lower = safer/slower; was 20.0 in earlier versions)")
+    p.add_argument("--init-duration", type=float, default=5.0,
+                   help="Seconds to take moving from current pose to ready pose")
+    p.add_argument("--settle-duration", type=float, default=2.0,
+                   help="Seconds to wait after init move so the arm settles at "
+                        "the target pose before entering standby (default 2.0)")
+    p.add_argument("--init-gripper-left", type=float, default=5.0,
+                   help="Starting gripper position 0..5.4 (default 5.0 ≈ open)")
+    p.add_argument("--init-gripper-right", type=float, default=5.0,
+                   help="Starting gripper position 0..5.4 (default 5.0 ≈ open)")
+    p.add_argument("--skip-init", action="store_true",
+                   help="Skip the slow move-to-ready-pose step (not recommended)")
+    p.add_argument("--substep-hz", type=float, default=30.0,
+                   help="Action sub-step dispatch rate (default 30 Hz). Lower this "
+                        "to slow down the whole chunk if motion still looks too fast.")
+    p.add_argument("--quiet-substeps", action="store_true",
+                   help="Suppress per-substep target printing (only chunk summaries).")
+    p.add_argument("--auto-start", action="store_true",
+                   help="Skip the post-init Enter prompt and start inference immediately.")
     args = p.parse_args()
 
     run(args)

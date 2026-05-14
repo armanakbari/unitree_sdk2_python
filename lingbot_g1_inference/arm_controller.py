@@ -84,6 +84,41 @@ WAIST_JOINTS = [G1JointIndex.WaistYaw, G1JointIndex.WaistRoll, G1JointIndex.Wais
 LEG_JOINTS = list(range(0, 12))  # joints 0..11
 
 
+# Conservative joint limits (radians) for the G1 29-DoF arm, in the same order
+# as ARM_JOINTS. Slightly tighter than the hardware limits to keep a margin.
+# Order: [L pitch, L roll, L yaw, L elbow, L wristR, L wristP, L wristY,
+#         R pitch, R roll, R yaw, R elbow, R wristR, R wristP, R wristY]
+ARM_JOINT_MIN = np.array([
+    -2.8,  -0.4, -2.4, -0.5, -1.9, -1.5, -1.5,   # left
+    -2.8,  -2.2, -2.4, -0.5, -1.9, -1.5, -1.5,   # right
+], dtype=np.float64)
+ARM_JOINT_MAX = np.array([
+     1.4,   2.2,  2.4,  2.9,  1.9,  1.5,  1.5,   # left
+     1.4,   0.4,  2.4,  2.9,  1.9,  1.5,  1.5,   # right
+], dtype=np.float64)
+
+# A safe ready pose: arms slightly forward with elbows bent ~90° — palms facing
+# each other in front of the robot. Good starting point for manipulation tasks.
+# Order matches ARM_JOINTS. Tune to taste.
+PI_2 = 1.5707963267948966
+# INIT_POSE_READY = np.array([
+#     # Left arm: shoulder pitch=-0.3 (slight up), roll=+0.2 (slight out),
+#     #           yaw=0, elbow=+pi/2 (90°), wrist all zero
+#     -0.3,  0.2,  0.0,  PI_2,  0.0, 0.0, 0.0,
+#     # Right arm: mirrored — roll=-0.2
+#     -0.3, -0.2,  0.0,  PI_2,  0.0, 0.0, 0.0,
+# ], dtype=np.float64)
+
+# lingbot_g1.main:   t=1 f=14 | L=[+0.158 +0.103 +0.065 +0.025 -0.239 -0.243 -0.311] 
+# R=[+0.138 -0.044 +0.017 +0.047 +0.027 -0.237 +0.063] | g=(5.36,5.40)
+INIT_POSE_READY = np.array([
+    # Left arm: shoulder pitch=-0.3 (slight up), roll=+0.2 (slight out),
+    #           yaw=0, elbow=+pi/2 (90°), wrist all zero
+    0.158,  0.1,  0.06,  0.2,  -0.23, -0.24, -0.4,
+    # Right arm: mirrored — roll=-0.2
+    0.14, -0.04,  0.01,  0.2,  0.03, -0.24, 0.06,
+], dtype=np.float64)
+
 class ArmController:
     def __init__(self,
                  publish_hz: float = 50.0,
@@ -147,11 +182,44 @@ class ArmController:
         return np.array([state.motor_state[j].q for j in ARM_JOINTS], dtype=np.float64)
 
     def set_arm_target(self, q_target: np.ndarray):
-        """Set the 14-DoF arm joint target (radians). Thread-safe."""
+        """Set the 14-DoF arm joint target (radians). Thread-safe. Clipped to
+        per-joint position limits."""
         if q_target.shape != (14,):
             raise ValueError(f"Expected shape (14,), got {q_target.shape}")
+        clipped = np.clip(q_target, ARM_JOINT_MIN, ARM_JOINT_MAX)
         with self._target_lock:
-            self._q_target = q_target.astype(np.float64).copy()
+            self._q_target = clipped.astype(np.float64).copy()
+
+    def set_velocity_limit(self, vlim: float):
+        """Adjust the per-tick velocity clamp. Use a small value (e.g. 2-5 rad/s)
+        for initialization moves, then raise to the operating value before the
+        main inference loop starts."""
+        self.velocity_limit = vlim
+
+    def move_to_pose(self, target_q: np.ndarray, duration: float = 4.0,
+                     velocity_limit: float = 2.0):
+        """Smoothly interpolate from current arm pose to target_q over `duration`
+        seconds. Blocks until done. The publish thread keeps streaming at 50 Hz;
+        this method just rewrites the target every tick to make the trajectory
+        slow and predictable.
+
+        velocity_limit is temporarily set low during the move so the per-tick
+        clamp doesn't dominate the trajectory."""
+        target_q = np.clip(np.asarray(target_q, dtype=np.float64),
+                           ARM_JOINT_MIN, ARM_JOINT_MAX)
+        start_q = self.get_arm_q().copy()
+
+        saved_vlim = self.velocity_limit
+        self.velocity_limit = velocity_limit
+        try:
+            steps = max(1, int(duration * self.publish_hz))
+            for i in range(steps + 1):
+                alpha = i / steps
+                interp = start_q + alpha * (target_q - start_q)
+                self.set_arm_target(interp)
+                time.sleep(self.control_dt)
+        finally:
+            self.velocity_limit = saved_vlim
 
     def disable_arm_sdk(self):
         """Smoothly ramp motor_cmd[29].q from 1 to 0 to return arm control to

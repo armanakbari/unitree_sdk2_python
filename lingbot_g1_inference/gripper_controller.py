@@ -87,6 +87,22 @@ class GripperController:
             self._left_target = left
             self._right_target = right
 
+    def move_to_targets(self, left: float, right: float, duration: float = 2.0):
+        """Smoothly interpolate gripper targets over `duration` seconds. Blocks
+        until done. The publish thread continues at 200 Hz with its built-in
+        rate limit; this just steps the target."""
+        l_start, r_start = self.get_state()
+        l_end = float(np.clip(left, GRIPPER_MIN, GRIPPER_MAX))
+        r_end = float(np.clip(right, GRIPPER_MIN, GRIPPER_MAX))
+
+        steps = max(1, int(duration * self.publish_hz))
+        for i in range(steps + 1):
+            alpha = i / steps
+            li = l_start + alpha * (l_end - l_start)
+            ri = r_start + alpha * (r_end - r_start)
+            self.set_targets(li, ri)
+            time.sleep(self.control_dt)
+
     def get_state(self) -> tuple:
         with self._state_lock:
             return self._left_q, self._right_q
